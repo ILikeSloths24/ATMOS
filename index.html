@@ -1,0 +1,73 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ATMOS — Global Weather Intelligence</title>
+
+    <link rel="stylesheet" href="style.css">
+
+    <link href="https://unpkg.com/maplibre-gl@5.6.2/dist/maplibre-gl.css" rel="stylesheet">
+    <script src="https://unpkg.com/maplibre-gl@5.6.2/dist/maplibre-gl.js"></script>
+</head>
+
+<body>
+
+    <header class="topbar">
+        <div class="logo">ATMOS<span>.</span></div>
+        <div class="topbar-right">
+            <span class="live-indicator"></span>
+            <span>GLOBAL ATMOSPHERIC MONITOR</span>
+        </div>
+    </header>
+
+    <main>
+        <aside class="sidebar">
+            <div class="section-heading">ATMOSPHERIC LAYERS</div>
+
+            <button class="layer-button active" data-layer="clouds">
+                CLOUD COVER
+            </button>
+
+            <button class="layer-button" data-layer="temperature">
+                TEMPERATURE
+            </button>
+
+            <button class="layer-button" data-layer="pressure">
+                AIR PRESSURE
+            </button>
+
+            <button class="layer-button" data-layer="wind">
+                WIND
+            </button>
+
+            <button class="layer-button" data-layer="precipitation">
+                PRECIPITATION
+            </button>
+
+            <div class="sidebar-footer">
+                <div class="section-heading">SYSTEM STATUS</div>
+                <p>MAP ENGINE <span>ONLINE</span></p>
+                <p>DATA FEED <span>CONNECTING</span></p>
+            </div>
+        </aside>
+
+        <section class="map-container">
+            <div id="map"></div>
+
+            <div class="map-label">
+                <span>GLOBAL VIEW</span>
+                <span>EARTH / 01</span>
+            </div>
+
+            <div class="coordinates">
+                ATMOSPHERIC DATA VISUALISATION
+            </div>
+        </section>
+    </main>
+
+    <script src="script.js"></script>
+
+</body>
+</html>
