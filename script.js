@@ -32,6 +32,15 @@ const map = new maplibregl.Map({
 map.addControl(new maplibregl.NavigationControl(), "top-right");
 
 let temperatureLoaded = false;
+let temperatureLoading = false;
+
+const MIN_LAT = -85;
+const MAX_LAT = 85;
+const LAT_STEP = 10;
+const LON_STEP = 15;
+
+const LAT_COUNT = 18;
+const LON_COUNT = 24;
 
 function getColour(temp) {
     const stops = [
@@ -61,152 +70,188 @@ function getColour(temp) {
 
 async function loadTemperature() {
     if (temperatureLoaded) {
-        map.setLayoutProperty("dark-map", "visibility", "none");
-        map.setLayoutProperty("temperature-image", "visibility", "visible");
         return;
     }
 
-    console.log("Fetching global temperature data...");
-
-    const locations = [];
-
-    for (let lat = -80; lat <= 80; lat += 10) {
-        for (let lon = -180; lon < 180; lon += 10) {
-            locations.push({ lat, lon });
-        }
+    if (temperatureLoading) {
+        return;
     }
 
-    const readings = [];
-    const batchSize = 50;
+    temperatureLoading = true;
 
-    for (let i = 0; i < locations.length; i += batchSize) {
-        const batch = locations.slice(i, i + batchSize);
+    try {
+        console.log("Fetching global temperatures...");
 
-        const lats = batch.map(p => p.lat).join(",");
-        const lons = batch.map(p => p.lon).join(",");
+        const locations = [];
 
-        const url =
-            `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m`;
+        for (let lat = MIN_LAT; lat <= MAX_LAT; lat += LAT_STEP) {
+            for (let lon = -180; lon < 180; lon += LON_STEP) {
+                locations.push({ lat, lon });
+            }
+        }
 
-        try {
+        const grid = Array.from(
+            { length: LAT_COUNT },
+            () => new Array(LON_COUNT).fill(null)
+        );
+
+        const batchSize = 50;
+
+        for (let i = 0; i < locations.length; i += batchSize) {
+            const batch = locations.slice(i, i + batchSize);
+
+            const lats = batch.map(p => p.lat).join(",");
+            const lons = batch.map(p => p.lon).join(",");
+
+            const url =
+                `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m`;
+
             const response = await fetch(url);
 
             if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
+                throw new Error(`Weather API error: ${response.status}`);
             }
 
-            const data = await response.json();
+            const result = await response.json();
+            const data = Array.isArray(result) ? result : [result];
 
             data.forEach((weather, index) => {
                 const temp = weather.current?.temperature_2m;
 
-                if (temp == null) return;
+                if (temp == null || !batch[index]) return;
 
-                readings.push({
-                    lat: batch[index].lat,
-                    lon: batch[index].lon,
-                    temp
-                });
+                const latIndex = Math.round(
+                    (batch[index].lat - MIN_LAT) / LAT_STEP
+                );
+
+                const lonIndex = Math.round(
+                    (batch[index].lon + 180) / LON_STEP
+                ) % LON_COUNT;
+
+                grid[latIndex][lonIndex] = temp;
             });
-
-        } catch (error) {
-            console.error("Weather request failed:", error);
         }
-    }
 
-    if (readings.length === 0) {
-        console.error("No temperature readings received.");
-        return;
-    }
+        let validReadings = 0;
 
-    console.log(`${readings.length} readings received.`);
+        grid.forEach(row => {
+            row.forEach(temp => {
+                if (temp !== null) validReadings++;
+            });
+        });
 
-    // Generate thermal image
-    const width = 720;
-    const height = 360;
+        if (validReadings === 0) {
+            throw new Error("No temperature readings received.");
+        }
 
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
+        console.log(`${validReadings} readings received.`);
 
-    const ctx = canvas.getContext("2d");
-    const image = ctx.createImageData(width, height);
+        // Create the global temperature image.
+        const width = 720;
+        const height = 340;
 
-    // Interpolate between nearby weather readings
-    for (let y = 0; y < height; y++) {
-        const lat = 80 - (y / height) * 160;
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
 
-        for (let x = 0; x < width; x++) {
-            const lon = (x / width) * 360 - 180;
+        const ctx = canvas.getContext("2d");
+        const image = ctx.createImageData(width, height);
 
-            let weightedTemp = 0;
-            let totalWeight = 0;
+        for (let y = 0; y < height; y++) {
+            const mercatorY = 1 - (2 * y) / (height - 1);
 
-            for (const point of readings) {
-                let lonDiff = Math.abs(lon - point.lon);
-                lonDiff = Math.min(lonDiff, 360 - lonDiff);
+            const lat = Math.atan(
+                Math.sinh(Math.PI * mercatorY)
+            ) * (180 / Math.PI);
 
-                const latDiff = lat - point.lat;
+            const latPosition = Math.max(
+                0,
+                Math.min(LAT_COUNT - 1, (lat - MIN_LAT) / LAT_STEP)
+            );
 
-                const distance =
-                    (lonDiff * lonDiff) +
-                    (latDiff * latDiff);
+            const latLow = Math.floor(latPosition);
+            const latHigh = Math.min(LAT_COUNT - 1, latLow + 1);
+            const latFraction = latPosition - latLow;
 
-                const weight = 1 / Math.pow(distance + 20, 2);
+            for (let x = 0; x < width; x++) {
+                const lon = -180 + (x / (width - 1)) * 360;
 
-                weightedTemp += point.temp * weight;
-                totalWeight += weight;
+                const lonPosition = (lon + 180) / LON_STEP;
+
+                const lonLow = Math.floor(lonPosition) % LON_COUNT;
+                const lonHigh = (lonLow + 1) % LON_COUNT;
+                const lonFraction = lonPosition - Math.floor(lonPosition);
+
+                const samples = [
+                    { value: grid[latLow][lonLow], weight: (1 - latFraction) * (1 - lonFraction) },
+                    { value: grid[latLow][lonHigh], weight: (1 - latFraction) * lonFraction },
+                    { value: grid[latHigh][lonLow], weight: latFraction * (1 - lonFraction) },
+                    { value: grid[latHigh][lonHigh], weight: latFraction * lonFraction }
+                ];
+
+                let total = 0;
+                let weightTotal = 0;
+
+                for (const sample of samples) {
+                    if (sample.value !== null) {
+                        total += sample.value * sample.weight;
+                        weightTotal += sample.weight;
+                    }
+                }
+
+                const temperature = weightTotal > 0
+                    ? total / weightTotal
+                    : 0;
+
+                const colour = getColour(temperature);
+                const index = (y * width + x) * 4;
+
+                image.data[index] = colour[0];
+                image.data[index + 1] = colour[1];
+                image.data[index + 2] = colour[2];
+                image.data[index + 3] = 255;
             }
-
-            const temperature = weightedTemp / totalWeight;
-            const colour = getColour(temperature);
-
-            const index = (y * width + x) * 4;
-
-            image.data[index] = colour[0];
-            image.data[index + 1] = colour[1];
-            image.data[index + 2] = colour[2];
-            image.data[index + 3] = 190;
         }
+
+        ctx.putImageData(image, 0, 0);
+
+        map.addSource("temperature-image-source", {
+            type: "image",
+            url: canvas.toDataURL("image/png"),
+            coordinates: [
+                [-180, 85.051129],
+                [180, 85.051129],
+                [180, -85.051129],
+                [-180, -85.051129]
+            ]
+        });
+
+        map.addLayer({
+            id: "temperature-image",
+            type: "raster",
+            source: "temperature-image-source",
+            paint: {
+                "raster-opacity": 0.4,
+                "raster-resampling": "linear"
+            }
+        });
+
+        temperatureLoaded = true;
+
+        console.log("Thermal map generated successfully.");
+
+    } catch (error) {
+        console.error("Temperature loading failed:", error);
+    } finally {
+        temperatureLoading = false;
     }
-
-    ctx.putImageData(image, 0, 0);
-
-    const imageUrl = canvas.toDataURL("image/png");
-
-    map.addSource("temperature-image-source", {
-        type: "image",
-        url: imageUrl,
-        coordinates: [
-            [-180, 80],
-            [180, 80],
-            [180, -80],
-            [-180, -80]
-]
-    });
-
-    map.addLayer({
-        id: "temperature-image",
-        type: "raster",
-        source: "temperature-image-source",
-        paint: {
-            "raster-opacity": 0.8,
-            "raster-resampling": "linear"
-        }
-    });
-
-    temperatureLoaded = true;
-
-    map.setPaintProperty("dark-map", "raster-opacity", 0.75);
-
-    console.log("Thermal map generated.");
 }
 
 map.on("load", () => {
     console.log("ATMOS ready.");
 });
 
-
+// Layer switching
 document.querySelectorAll(".layer-button").forEach(button => {
     button.addEventListener("click", async () => {
         document.querySelectorAll(".layer-button").forEach(btn => {
@@ -216,30 +261,26 @@ document.querySelectorAll(".layer-button").forEach(button => {
         button.classList.add("active");
 
         if (button.dataset.layer === "temperature") {
-            try {
-                await loadTemperature();
+            await loadTemperature();
 
-                if (temperatureLoaded) {
-                    map.setLayoutProperty(
-                        "temperature-image",
-                        "visibility",
-                        "visible"
-                    );
+            if (temperatureLoaded) {
+                map.setLayoutProperty(
+                    "temperature-image",
+                    "visibility",
+                    "visible"
+                );
 
-                    map.setLayoutProperty(
-                        "dark-map",
-                        "visibility",
-                        "visible"
-                    );
+                map.setLayoutProperty(
+                    "dark-map",
+                    "visibility",
+                    "visible"
+                );
 
-                    map.setPaintProperty(
-                        "dark-map",
-                        "raster-opacity",
-                        0.25
-                    );
-                }
-            } catch (error) {
-                console.error("Temperature layer error:", error);
+                map.setPaintProperty(
+                    "dark-map",
+                    "raster-opacity",
+                    0.90
+                );
             }
         } else {
             map.setLayoutProperty(
@@ -265,10 +306,15 @@ document.querySelectorAll(".layer-button").forEach(button => {
     });
 });
 
-
+// Click anywhere to inspect the temperature.
 map.on("click", async (event) => {
     const latitude = event.lngLat.lat;
     const longitude = event.lngLat.lng;
+
+    const popup = new maplibregl.Popup()
+        .setLngLat([longitude, latitude])
+        .setHTML("<strong>Loading temperature...</strong>")
+        .addTo(map);
 
     try {
         const url =
@@ -281,20 +327,25 @@ map.on("click", async (event) => {
         }
 
         const data = await response.json();
-        const temperature = data.current.temperature_2m;
+        const temperature = data.current?.temperature_2m;
 
-        new maplibregl.Popup()
-            .setLngLat([longitude, latitude])
-            .setHTML(`
-                <div style="font-family: Arial; color: #222;">
-                    <strong>Temperature</strong>
-                    <h2>${temperature}°C</h2>
-                    <small>${latitude.toFixed(2)}°, ${longitude.toFixed(2)}°</small>
-                </div>
-            `)
-            .addTo(map);
+        if (temperature == null) {
+            throw new Error("No temperature available.");
+        }
+
+        popup.setHTML(`
+            <div style="font-family: Arial; color: #222;">
+                <strong>Temperature</strong>
+                <h2>${temperature}°C</h2>
+                <small>
+                    ${latitude.toFixed(2)}°,
+                    ${longitude.toFixed(2)}°
+                </small>
+            </div>
+        `);
 
     } catch (error) {
         console.error("Location temperature error:", error);
+        popup.setHTML("<strong>Unable to load temperature.</strong>");
     }
 });
