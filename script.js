@@ -37,7 +37,7 @@ const mapReady = new Promise(resolve => {
 let temperatureLoaded = false;
 let temperatureLoadPromise = null;
 
-const GRID_CACHE_KEY = "atmos_temperature_grid_v3";
+const GRID_CACHE_KEY = "atmos_temperature_grid_v4";
 const GRID_CACHE_DURATION = 30 * 60 * 1000;
 
 const locationCache = new Map();
@@ -80,11 +80,16 @@ function getColour(temp) {
 }
 
 // Generate the temperature image from a grid.
-async function generateTemperatureImage(grid) {
+
+async function generateTemperatureImage(data) {
     await mapReady;
 
-    const width = 720;
-    const height = 340;
+    const latitudes = data.latitude;
+    const longitudes = data.longitude;
+    const temperatures = data.temperature;
+
+    const width = longitudes.length;
+    const height = latitudes.length;
 
     const canvas = document.createElement("canvas");
     canvas.width = width;
@@ -94,62 +99,11 @@ async function generateTemperatureImage(grid) {
     const image = ctx.createImageData(width, height);
 
     for (let y = 0; y < height; y++) {
-        const mercatorY = 1 - (2 * y) / (height - 1);
-
-        const lat = Math.atan(
-            Math.sinh(Math.PI * mercatorY)
-        ) * (180 / Math.PI);
-
-        const latPosition = Math.max(
-            0,
-            Math.min(LAT_COUNT - 1, (lat - MIN_LAT) / LAT_STEP)
-        );
-
-        const latLow = Math.floor(latPosition);
-        const latHigh = Math.min(LAT_COUNT - 1, latLow + 1);
-        const latFraction = latPosition - latLow;
-
         for (let x = 0; x < width; x++) {
-            const lon = -180 + (x / (width - 1)) * 360;
 
-            const lonPosition = (lon + 180) / LON_STEP;
-
-            const lonLow = Math.floor(lonPosition) % LON_COUNT;
-            const lonHigh = (lonLow + 1) % LON_COUNT;
-            const lonFraction = lonPosition - Math.floor(lonPosition);
-
-            const samples = [
-                {
-                    value: grid[latLow][lonLow],
-                    weight: (1 - latFraction) * (1 - lonFraction)
-                },
-                {
-                    value: grid[latLow][lonHigh],
-                    weight: (1 - latFraction) * lonFraction
-                },
-                {
-                    value: grid[latHigh][lonLow],
-                    weight: latFraction * (1 - lonFraction)
-                },
-                {
-                    value: grid[latHigh][lonHigh],
-                    weight: latFraction * lonFraction
-                }
-            ];
-
-            let total = 0;
-            let weightTotal = 0;
-
-            for (const sample of samples) {
-                if (sample.value !== null) {
-                    total += sample.value * sample.weight;
-                    weightTotal += sample.weight;
-                }
-            }
-
-            const temperature = weightTotal > 0
-                ? total / weightTotal
-                : 0;
+            // NOAA latitude runs from south to north.
+            // Flip the rows so the image runs north to south.
+            const temperature = temperatures[height - 1 - y][x];
 
             const colour = getColour(temperature);
             const index = (y * width + x) * 4;
@@ -165,8 +119,11 @@ async function generateTemperatureImage(grid) {
 
     const imageUrl = canvas.toDataURL("image/png");
 
-    if (map.getSource("temperature-image-source")) {
+    if (map.getLayer("temperature-image")) {
         map.removeLayer("temperature-image");
+    }
+
+    if (map.getSource("temperature-image-source")) {
         map.removeSource("temperature-image-source");
     }
 
@@ -174,11 +131,12 @@ async function generateTemperatureImage(grid) {
         type: "image",
         url: imageUrl,
         coordinates: [
-            [-180, 85.051129],
-            [180, 85.051129],
-            [180, -85.051129],
-            [-180, -85.051129]
-        ]
+    [longitudes[0] - 0.125, latitudes[height - 1] + 1.5],
+    [longitudes[width - 1] + 0.125, latitudes[height - 1] + 1.5],
+    [longitudes[width - 1] + 0.125, latitudes[0] + 1.5],
+    [longitudes[0] - 0.125, latitudes[0] + 1.5]
+]
+
     });
 
     map.addLayer({
@@ -193,8 +151,9 @@ async function generateTemperatureImage(grid) {
 
     temperatureLoaded = true;
 
-    console.log("Temperature image generated.");
+    console.log("NOAA temperature image generated.");
 }
+
 let apiCooldownUntil = 0;
 
 async function fetchWeather(url) {
@@ -216,83 +175,32 @@ async function fetchWeather(url) {
     return response;
 }
 // Fetch a fresh global temperature grid.
+
 async function fetchTemperatureGrid() {
-    console.log("Fetching fresh global temperatures...");
+    console.log("Fetching NOAA GFS temperatures...");
 
-    const locations = [];
-
-    for (let lat = MIN_LAT; lat <= MAX_LAT; lat += LAT_STEP) {
-        for (let lon = -180; lon < 180; lon += LON_STEP) {
-            locations.push({ lat, lon });
-        }
-    }
-
-    const grid = Array.from(
-        { length: LAT_COUNT },
-        () => new Array(LON_COUNT).fill(null)
+    const response = await fetch(
+        "http://127.0.0.1:5000/api/temperature"
     );
 
-    const batchSize = 50;
-
-    for (let i = 0; i < locations.length; i += batchSize) {
-        const batch = locations.slice(i, i + batchSize);
-
-        const lats = batch.map(p => p.lat).join(",");
-        const lons = batch.map(p => p.lon).join(",");
-
-        const url =
-            `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m`;
-
-        const response = await fetchWeather(url);
-
-        const result = await response.json();
-        const data = Array.isArray(result) ? result : [result];
-
-        data.forEach((weather, index) => {
-            const temp = weather.current?.temperature_2m;
-
-            if (temp == null || !batch[index]) return;
-
-            const latIndex = Math.round(
-                (batch[index].lat - MIN_LAT) / LAT_STEP
-            );
-
-            const lonIndex = Math.round(
-                (batch[index].lon + 180) / LON_STEP
-            ) % LON_COUNT;
-
-            grid[latIndex][lonIndex] = temp;
-        });
+    if (!response.ok) {
+        throw new Error(`NOAA backend error: ${response.status}`);
     }
 
-    let validReadings = 0;
+    const data = await response.json();
 
-    grid.forEach(row => {
-        row.forEach(temp => {
-            if (temp !== null) validReadings++;
-        });
-    });
-
-    if (validReadings === 0) {
-        throw new Error("No temperature readings received.");
+    if (data.error) {
+        throw new Error(data.error);
     }
 
-    console.log(`${validReadings} readings received.`);
+    console.log("NOAA temperature data received.");
+    console.log("Grid dimensions:", data.temperature.length, "x", data.temperature[0].length);
 
-    // Save the grid for 30 minutes.
-    try {
-        localStorage.setItem(
-            GRID_CACHE_KEY,
-            JSON.stringify({
-                timestamp: Date.now(),
-                grid: grid
-            })
-        );
-    } catch (error) {
-        console.warn("Could not save temperature cache:", error);
-    }
-
-    return grid;
+    return {
+        latitude: data.latitude,
+        longitude: data.longitude,
+        temperature: data.temperature
+    };
 }
 
 // Load temperatures, using the cache when possible.
