@@ -1,23 +1,24 @@
+
 * {
     margin: 0;
     padding: 0;
-    box-sizing: box;
+    box-sizing: border-box;
 }
 
 body {
     background: #080d14;
-    colour: #dce6f1;
+    color: #dce6f1;
     font-family: "Segoe UI", Arial, sans-serif;
     height: 100vh;
     overflow: hidden;
 }
 
-/* TOP BAR */ 
+/* TOP BAR */
 
 .topbar {
     height: 65px;
     background: #0c131e;
-    border-bottom: 1px solid #1c2b3b
+    border-bottom: 1px solid #1c2b3b;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -25,7 +26,7 @@ body {
 }
 
 .logo span {
-    colour: #43b5d9
+    color: #43b5d9;
 }
 
 .topbar-right {

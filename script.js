@@ -36,6 +36,7 @@ const mapReady = new Promise(resolve => {
 
 let temperatureLoaded = false;
 let temperatureLoadPromise = null;
+let noaaTemperatureGrid = null;
 
 const GRID_CACHE_KEY = "atmos_temperature_grid_v4";
 const GRID_CACHE_DURATION = 30 * 60 * 1000;
@@ -81,8 +82,11 @@ function getColour(temp) {
 
 // Generate the temperature image from a grid.
 
+
 async function generateTemperatureImage(data) {
     await mapReady;
+
+    noaaTemperatureGrid = data;
 
     const latitudes = data.latitude;
     const longitudes = data.longitude;
@@ -91,22 +95,95 @@ async function generateTemperatureImage(data) {
     const width = longitudes.length;
     const height = latitudes.length;
 
+    // Web Mercator latitude limits.
+    const MAX_LAT = 85.05112878;
+
+    // Convert latitude to Mercator Y.
+    function latitudeToMercatorY(latitude) {
+        const lat = Math.max(-MAX_LAT, Math.min(MAX_LAT, latitude));
+        const radians = lat * Math.PI / 180;
+
+        return (
+            1 - Math.log(
+                Math.tan(radians) + 1 / Math.cos(radians)
+            ) / Math.PI
+        ) / 2;
+    }
+
+    // Convert Mercator Y back to latitude.
+    function mercatorYToLatitude(y) {
+        return Math.atan(
+            Math.sinh(Math.PI * (1 - 2 * y))
+        ) * 180 / Math.PI;
+    }
+
+    // Create a destination canvas in Mercator projection.
+    const outputWidth = width;
+    const outputHeight = height;
+
     const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
+    canvas.width = outputWidth;
+    canvas.height = outputHeight;
 
     const ctx = canvas.getContext("2d");
-    const image = ctx.createImageData(width, height);
+    const image = ctx.createImageData(outputWidth, outputHeight);
 
-    for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
+    for (let y = 0; y < outputHeight; y++) {
+        const mercatorY = y / (outputHeight - 1);
 
-            // NOAA latitude runs from south to north.
-            // Flip the rows so the image runs north to south.
-            const temperature = temperatures[height - 1 - y][x];
+        const latitude = mercatorYToLatitude(mercatorY);
+
+        // Find surrounding latitude rows.
+        let latIndex = 0;
+
+        while (
+            latIndex < height - 2 &&
+            latitudes[latIndex + 1] > latitude
+        ) {
+            latIndex++;
+        }
+
+        const latFraction = Math.max(0, Math.min(1,
+            (latitudes[latIndex] - latitude) /
+            (latitudes[latIndex] - latitudes[latIndex + 1])
+        ));
+
+        for (let x = 0; x < outputWidth; x++) {
+            const longitude = longitudes[0] +
+                (x / (outputWidth - 1)) *
+                (longitudes[width - 1] - longitudes[0]);
+
+            const lonIndex = Math.min(
+                width - 2,
+                Math.floor(
+                    (longitude - longitudes[0]) /
+                    (longitudes[1] - longitudes[0])
+                )
+            );
+
+            const lonFraction =
+                (longitude - longitudes[lonIndex]) /
+                (longitudes[lonIndex + 1] - longitudes[lonIndex]);
+
+            // NOAA latitude is north to south.
+            const topLeft = temperatures[latIndex][lonIndex];
+            const topRight = temperatures[latIndex][lonIndex + 1];
+
+            const bottomLeft = temperatures[latIndex + 1][lonIndex];
+            const bottomRight = temperatures[latIndex + 1][lonIndex + 1];
+
+            const top = topLeft +
+                (topRight - topLeft) * lonFraction;
+
+            const bottom = bottomLeft +
+                (bottomRight - bottomLeft) * lonFraction;
+
+            const temperature = top +
+                (bottom - top) * latFraction;
 
             const colour = getColour(temperature);
-            const index = (y * width + x) * 4;
+
+            const index = (y * outputWidth + x) * 4;
 
             image.data[index] = colour[0];
             image.data[index + 1] = colour[1];
@@ -131,12 +208,11 @@ async function generateTemperatureImage(data) {
         type: "image",
         url: imageUrl,
         coordinates: [
-    [longitudes[0] - 0.125, latitudes[height - 1] + 1.5],
-    [longitudes[width - 1] + 0.125, latitudes[height - 1] + 1.5],
-    [longitudes[width - 1] + 0.125, latitudes[0] + 1.5],
-    [longitudes[0] - 0.125, latitudes[0] + 1.5]
-]
-
+            [longitudes[0] - 0.125, MAX_LAT],
+            [longitudes[width - 1] + 0.125, MAX_LAT],
+            [longitudes[width - 1] + 0.125, -MAX_LAT],
+            [longitudes[0] - 0.125, -MAX_LAT]
+        ]
     });
 
     map.addLayer({
@@ -151,7 +227,7 @@ async function generateTemperatureImage(data) {
 
     temperatureLoaded = true;
 
-    console.log("NOAA temperature image generated.");
+    console.log("Mercator-projected NOAA temperature image generated.");
 }
 
 let apiCooldownUntil = 0;
@@ -321,68 +397,88 @@ document.querySelectorAll(".layer-button").forEach(button => {
     });
 });
 
-// Get temperature for a clicked location, using a cache.
+// Get temperature at a clicked location using the NOAA grid.
 async function getLocationTemperature(latitude, longitude) {
-    const cacheKey =
-        `${latitude.toFixed(2)},${longitude.toFixed(2)}`;
+    if (!noaaTemperatureGrid) {
+        throw new Error("NOAA temperature data has not loaded yet.");
+    }
 
-    // Check the location cache.
-    const cached = locationCache.get(cacheKey);
+    const latitudes = noaaTemperatureGrid.latitude;
+    const longitudes = noaaTemperatureGrid.longitude;
+    const temperatures = noaaTemperatureGrid.temperature;
 
+    // Match longitude to the NOAA grid.
+    const gridCentre =
+        (longitudes[0] + longitudes[longitudes.length - 1]) / 2;
+
+    longitude += 360 * Math.round((gridCentre - longitude) / 360);
+
+    // Check NOAA coverage.
     if (
-        cached &&
-        Date.now() - cached.timestamp < LOCATION_CACHE_DURATION
+        latitude < latitudes[0] ||
+        latitude > latitudes[latitudes.length - 1] ||
+        longitude < longitudes[0] ||
+        longitude > longitudes[longitudes.length - 1]
     ) {
-        console.log("Using cached location temperature.");
-        return cached.temperature;
+        throw new Error("Outside current NOAA data coverage.");
     }
 
-    // Avoid duplicate requests for the same location.
-    if (locationRequests.has(cacheKey)) {
-        return locationRequests.get(cacheKey);
-    }
-
-    const request = (async () => {
-        const url =
-            `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=temperature_2m`;
-
-        const response = await fetchWeather(url);
-
-        const data = await response.json();
-        const temperature = data.current?.temperature_2m;
-
-        if (temperature == null) {
-            throw new Error("No temperature available.");
+    // Find surrounding grid cells.
+    function findIndex(values, target) {
+        for (let i = 0; i < values.length - 1; i++) {
+            if (target >= values[i] && target <= values[i + 1]) {
+                return i;
+            }
         }
 
-        locationCache.set(cacheKey, {
-            temperature: temperature,
-            timestamp: Date.now()
-        });
-
-        return temperature;
-    })();
-
-    locationRequests.set(cacheKey, request);
-
-    try {
-        return await request;
-    } finally {
-        locationRequests.delete(cacheKey);
+        return values.length - 2;
     }
+
+    const latIndex = findIndex(latitudes, latitude);
+    const lonIndex = findIndex(longitudes, longitude);
+
+    const latFraction =
+        (latitude - latitudes[latIndex]) /
+        (latitudes[latIndex + 1] - latitudes[latIndex]);
+
+    const lonFraction =
+        (longitude - longitudes[lonIndex]) /
+        (longitudes[lonIndex + 1] - longitudes[lonIndex]);
+
+    // Get surrounding temperatures.
+    const bottomLeft = temperatures[latIndex][lonIndex];
+    const bottomRight = temperatures[latIndex][lonIndex + 1];
+    const topLeft = temperatures[latIndex + 1][lonIndex];
+    const topRight = temperatures[latIndex + 1][lonIndex + 1];
+
+    // Interpolate temperature.
+    const bottom =
+        bottomLeft + (bottomRight - bottomLeft) * lonFraction;
+
+    const top =
+        topLeft + (topRight - topLeft) * lonFraction;
+
+    return bottom + (top - bottom) * latFraction;
 }
 
-// Click anywhere on the map to inspect the temperature.
+
+// Click anywhere on the map to inspect NOAA temperature.
 map.on("click", async (event) => {
     const latitude = event.lngLat.lat;
     const longitude = event.lngLat.lng;
 
     const popup = new maplibregl.Popup()
         .setLngLat([longitude, latitude])
-        .setHTML("<strong>Loading temperature...</strong>")
+        .setHTML("<strong>Loading NOAA temperature...</strong>")
         .addTo(map);
 
     try {
+        const loaded = await loadTemperature();
+
+        if (!loaded) {
+            throw new Error("Unable to load NOAA data.");
+        }
+
         const temperature = await getLocationTemperature(
             latitude,
             longitude
@@ -390,8 +486,8 @@ map.on("click", async (event) => {
 
         popup.setHTML(`
             <div style="font-family: Arial; color: #222;">
-                <strong>Temperature</strong>
-                <h2>${temperature}°C</h2>
+                <strong>NOAA GFS Temperature</strong>
+                <h2>${temperature.toFixed(1)}°C</h2>
                 <small>
                     ${latitude.toFixed(2)}°,
                     ${longitude.toFixed(2)}°
@@ -400,10 +496,10 @@ map.on("click", async (event) => {
         `);
 
     } catch (error) {
-        console.error("Location temperature error:", error);
+        console.error("NOAA location temperature error:", error);
 
-        popup.setHTML(
-            "<strong>Unable to load temperature. Try again shortly.</strong>"
-        );
+        popup.setHTML(`
+            <strong>${error.message}</strong>
+        `);
     }
 });
